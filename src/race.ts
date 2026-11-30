@@ -1,38 +1,39 @@
 // Job: the causal race-mode engine for a full 24-hour window — the
-// "Pullback Rider". It is a different design from the 4-hour scalp engine
-// (EMA(8/21) cross + 1-bar momentum churn with a forced trade-count
-// top-up) and from the earlier 24-hour regime engine: this one never
-// chases 1-minute noise and never forces trades. It waits for a
-// multi-horizon uptrend, buys only the pullback (or a confirmed 240-bar
-// breakout), scales in at most three $100 legs, and lets volatility
-// decide whether the day is tradable at all.
+// "Range Rider". It is a different design from v1's "Pullback Rider"
+// (one trend-only engine: pullback + breakout entries whenever the EMAs
+// aligned up) and from the 4-hour scalp engine and the earlier 24-hour
+// regime engine. v1's diagnosis (tools/diagnose_v1.py) showed, on the
+// published dev window (drift only +15.4 bps over 24h, range 442 bps —
+// a RANGE day, not a trend day):
+//   - Pullback entries WORK: 13 trips, +$2.11.
+//   - Breakout entries BLEED: 5 trips, -$1.70 (avg -$0.34, worst -$0.65).
+//     Breakouts buy the top of a range and reverse. v2 KILLS breakouts.
+//   - SL -30 bps is the main leak: 7 SL trips, -$3.55, because
+//     whole-position sells bundle legs (one leg's stop exits every leg).
+//     v2 widens the trend stop to -50 bps.
+//   - Down-drift slices bleed: last 6h (drift -106 bps) -$1.84 with 12
+//     trades. v2 trades NOTHING in a down regime.
+//   - Buy-and-hold $100 for the day = +$0.02. The money is in the
+//     swings (range 442 bps), not the drift. v2 adds a MEAN-REVERSION
+//     engine for range regimes: buy the dip below EMA48, sell the bounce.
 //
-//   Regime : EMA(12) > EMA(48) > EMA(240) is an uptrend; anything else is
-//            flat-only (long-only bot: no short side to use in a downtrend).
-//   Vol gate: 60-bar mean |1-bar return| must sit in [1.5, 8] bps. Below
-//            1.5 the day is dead (no move pays the ~9 bps round trip);
-//            above 8 the tape is too noisy to hold a leg.
-//   Pullback: in an uptrend, the close dips to/below EMA(12) while staying
-//            at/above EMA(48) -> buy one $100 leg. Buys the dip, not the top.
-//   Breakout: in an uptrend, the close breaks the 240-bar high with a
-//            24-bar momentum of at least +10 bps -> buy one $100 leg.
-//   Legs   : at most 3 legs of $100, spaced >= 12 bars apart; each leg has
-//            its own TP +80 / SL -30 / 300-bar time exit (sweep legs
-//            +30 / -10 / 60). The wider targets were tuned on the dev
-//            window (TP 60 / SL 20 / 180 bled -$7.46 across nine slices;
-//            TP 80 / SL 30 / 300 bled -$2.95 and was better on 6 of 9
-//            slices, with the full 24 hours at +$0.42): with a ~9 bps
-//            round trip, narrow stops get hunted by 1-minute noise while
-//            wider exits let a pullback leg ride the trend. When any leg's
-//            exit hits, the WHOLE position is sold in one order — a
-//            partial-leg sell can fall below the $100 minimum notional
-//            once the leg has lost a few bps, and the harness rejects it.
-//            After a stop-loss, 30 bars of cooldown.
-//   Halt   : if equity falls 1.5% below its running peak, no new entries
-//            for the rest of the day (open legs still exit normally).
-//   Sweep  : if nothing has been bought by bar 1200 (last 4 hours) and the
-//            24-bar momentum is at least +5 bps above EMA(48), one $100
-//            sweep leg, so a quiet day still ends with a position on.
+//   Regime (causal, trailing 240 bars): drift240 = close/close[-240] - 1.
+//     TREND-UP: drift240 >= +100 bps AND EMA12 > EMA48 > EMA240 aligned.
+//     DOWN:     drift240 <= -25 bps -> NO entries at all.
+//     RANGE:    everything else (drift between -25 and +100 bps).
+//   TREND-UP engine: pullback entries ONLY (close <= EMA12, >= EMA48),
+//     at most 2 legs of $100, spacing >= 12 bars, exits TP +100 /
+//     SL -50 / hold 300 bars, whole-position sell on any leg's exit.
+//   RANGE engine: buy the dip (close >= 25 bps below EMA48) only while
+//     drift240 >= 0 (no falling knives), EMA48 itself rising (now >= its
+//     value 24 bars ago — no dip-buys into a rollover), and the close at
+//     least 20 bps above the 240-bar low; exits TP +50 / SL -25 /
+//     hold 120 bars. Same sizing/spacing/cooldown/halt/sweep as v1.
+//   The drift classifier needs >= 120 bars of history (half its window)
+//   before it fires: a 240-bar drift over 60 bars of history is noise.
+//   Race warm-up bars provide that history from bar 0, so it costs
+//   nothing live; in cold-start backtests it only delays the first
+//   entry, which is the honest behaviour.
 //
 // Everything is causal (only past closes), deterministic (no clock, no
 // randomness, no environment), and sized at the $100 minimum so a round
@@ -44,25 +45,34 @@ import type { Batch, OrderInput } from "./vendor/makefun-bars.ts";
 const SYMBOL = "CBBTC";
 const SIZE_USDC_MICRO = 100_000_000; // $100 per leg (the minimum notional)
 const MAX_SLIPPAGE_BPS = 500;
-const MAX_LEGS = 3;
+const MAX_LEGS = 2;
 const LEG_SPACING_BARS = 12;
 const SL_COOLDOWN_BARS = 30;
 const SWEEP_AFTER_BARS = 1200; // last 4 hours of the 1440-bar race
 
-const TP_BPS = 80;
-const SL_BPS = 30;
-const MAX_HOLD_BARS = 300;
+const UP_TREND_DRIFT_BPS = 100;
+const DOWN_DRIFT_BPS = -25;
+const RANGE_DRIFT_MIN_BPS = 0;
+const DRIFT_MIN_BARS = 120;
+
+const TREND_TP_BPS = 100;
+const TREND_SL_BPS = 50;
+const TREND_MAX_HOLD_BARS = 300;
+const RANGE_DIP_BPS = 25;
+const RANGE_TP_BPS = 50;
+const RANGE_SL_BPS = 25;
+const RANGE_MAX_HOLD_BARS = 120;
+const LOW_GUARD_BPS = 20;
 const SWEEP_TP_BPS = 30;
 const SWEEP_SL_BPS = 10;
 const SWEEP_MAX_HOLD_BARS = 60;
 
 const VOL_MIN_BPS = 1.5;
 const VOL_MAX_BPS = 8.0;
-const BREAKOUT_MOM_BPS = 10;
 const SWEEP_MOM_BPS = 5;
 const HALT_DD_BPS = 150; // 1.5% below the running equity peak
 
-type LegKind = "pullback" | "breakout" | "sweep";
+type LegKind = "pullback" | "range" | "sweep";
 
 interface Leg {
   qty: bigint;
@@ -76,6 +86,7 @@ export class RaceEngine {
   private readonly emaMid = new Ema(48);
   private readonly emaSlow = new Ema(240);
   private closes: number[] = []; // past closes, oldest first, current last
+  private midHist: number[] = []; // EMA48 value after each observed bar
   private legs: Leg[] = [];
   private pendingKind: LegKind = "pullback";
   private barsSeen = 0;
@@ -107,7 +118,8 @@ export class RaceEngine {
         let stoppedOut = false;
         while (remaining > 0n && this.legs.length > 0) {
           const leg = this.legs[0];
-          const slBps = leg.kind === "sweep" ? SWEEP_SL_BPS : SL_BPS;
+          const slBps = leg.kind === "sweep" ? SWEEP_SL_BPS
+            : leg.kind === "range" ? RANGE_SL_BPS : TREND_SL_BPS;
           const pnlBps = (Number(f.price) / 1e5 / leg.entryPrice - 1) * 10000;
           if (pnlBps <= -slBps) stoppedOut = true;
           if (leg.qty <= remaining) {
@@ -137,6 +149,8 @@ export class RaceEngine {
     this.emaSlow.update(close);
     this.closes.push(close);
     if (this.closes.length > 241) this.closes.shift();
+    this.midHist.push(this.emaMid.current as number);
+    if (this.midHist.length > 300) this.midHist.shift();
   }
 
   private vol60Bps(): number {
@@ -150,22 +164,52 @@ export class RaceEngine {
     return sum / m;
   }
 
-  private donchianHigh240(): number | null {
-    // Highest close of the last 240 bars BEFORE the current bar.
+  private donchianLow240(): number | null {
+    // Lowest close of the last 240 bars BEFORE the current bar.
     const n = this.closes.length;
     if (n < 2) return null;
     const m = Math.min(240, n - 1);
-    let hi = -Infinity;
+    let lo = Infinity;
     for (let j = n - 1 - m; j < n - 1; j++) {
-      if (this.closes[j] > hi) hi = this.closes[j];
+      if (this.closes[j] < lo) lo = this.closes[j];
     }
-    return hi;
+    return lo;
   }
 
   private momentum24Bps(close: number): number {
     const n = this.closes.length;
     if (n < 25) return 0;
     return (close / this.closes[n - 25] - 1) * 10000;
+  }
+
+  private drift240Bps(): number | null {
+    // Drift over the trailing 240 bars (or fewer at cold start). Needs at
+    // least DRIFT_MIN_BARS of history before it classifies anything.
+    const n = this.closes.length;
+    if (n < DRIFT_MIN_BARS) return null;
+    const m = Math.min(240, n - 1);
+    return (this.closes[n - 1] / this.closes[n - 1 - m] - 1) * 10000;
+  }
+
+  private emaMid24BarsAgo(): number | null {
+    // EMA48 value 24 bars ago, from the recorded EMA history.
+    if (this.midHist.length < 25) return null;
+    return this.midHist[this.midHist.length - 25];
+  }
+
+  private tpFor(leg: Leg): number {
+    if (leg.kind === "sweep") return SWEEP_TP_BPS;
+    return leg.kind === "range" ? RANGE_TP_BPS : TREND_TP_BPS;
+  }
+
+  private slFor(leg: Leg): number {
+    if (leg.kind === "sweep") return SWEEP_SL_BPS;
+    return leg.kind === "range" ? RANGE_SL_BPS : TREND_SL_BPS;
+  }
+
+  private holdFor(leg: Leg): number {
+    if (leg.kind === "sweep") return SWEEP_MAX_HOLD_BARS;
+    return leg.kind === "range" ? RANGE_MAX_HOLD_BARS : TREND_MAX_HOLD_BARS;
   }
 
   /**
@@ -188,16 +232,13 @@ export class RaceEngine {
       for (const leg of this.legs) {
         const pnlBps = (close / leg.entryPrice - 1) * 10000;
         const held = seq - leg.entrySeq;
-        const tp = leg.kind === "sweep" ? SWEEP_TP_BPS : TP_BPS;
-        const sl = leg.kind === "sweep" ? SWEEP_SL_BPS : SL_BPS;
-        const maxHold = leg.kind === "sweep" ? SWEEP_MAX_HOLD_BARS : MAX_HOLD_BARS;
-        if (pnlBps >= tp || pnlBps <= -sl || held >= maxHold) {
+        if (pnlBps >= this.tpFor(leg) || pnlBps <= -this.slFor(leg) || held >= this.holdFor(leg)) {
           return [{ side: "sell", symbol: SYMBOL, qty: positionQty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
         }
       }
     }
 
-    // Entries: patient only — never while halted, never more than 3 legs,
+    // Entries: patient only — never while halted, never more than 2 legs,
     // never sooner than 12 bars after the last leg, never within 30 bars
     // of a stop-loss.
     if (halted || this.legs.length >= MAX_LEGS) return [];
@@ -209,23 +250,48 @@ export class RaceEngine {
     const mid = this.emaMid.current;
     const slow = this.emaSlow.current;
     if (fast === null || mid === null || slow === null) return [];
-    const uptrend = fast > mid && mid > slow;
-    const vol = this.vol60Bps();
-    const volOk = vol >= VOL_MIN_BPS && vol <= VOL_MAX_BPS;
-    const mom24 = this.momentum24Bps(close);
 
-    if (uptrend && volOk && close <= fast && close >= mid) {
-      this.pendingKind = "pullback";
-      return this.buyOrder(cash);
-    }
-    const hi240 = this.donchianHigh240();
-    if (uptrend && volOk && hi240 !== null && close > hi240 && mom24 >= BREAKOUT_MOM_BPS) {
-      this.pendingKind = "breakout";
-      return this.buyOrder(cash);
-    }
-    if (this.barsSeen >= SWEEP_AFTER_BARS && this.buysFilled === 0 && mom24 >= SWEEP_MOM_BPS && close > mid) {
+    // Sweep FIRST (guardrail insurance, v1 condition): no buy yet, late
+    // day, momentum up and close above EMA48 -> one $100 leg. It must
+    // stay reachable even in a DOWN regime or out-of-range vol, or a
+    // dead/down race day could end with zero trades and fail the bar.
+    if (this.barsSeen >= SWEEP_AFTER_BARS && this.buysFilled === 0
+      && this.momentum24Bps(close) >= SWEEP_MOM_BPS && close > mid) {
       this.pendingKind = "sweep";
       return this.buyOrder(cash);
+    }
+
+    const vol = this.vol60Bps();
+    const volOk = vol >= VOL_MIN_BPS && vol <= VOL_MAX_BPS;
+    const drift = this.drift240Bps();
+    if (drift === null) return []; // warm-up: need history before classifying
+    const alignedUp = fast > mid && mid > slow;
+    if (drift <= DOWN_DRIFT_BPS) return []; // DOWN regime: stand down
+
+    if (drift >= UP_TREND_DRIFT_BPS && alignedUp) {
+      // TREND-UP: pullback entries only (breakouts killed — they bled
+      // -$1.70 in v1). Buy the dip to EMA12, never below EMA48.
+      if (volOk && close <= fast && close >= mid) {
+        this.pendingKind = "pullback";
+        return this.buyOrder(cash);
+      }
+      return [];
+    }
+
+    // RANGE regime: mean-reversion — buy the dip below EMA48, but never
+    // in a down drift (falling knife): drift must clear RANGE_DRIFT_MIN_BPS.
+    // The mid-line itself must be rising too (no dip-buys into a rollover),
+    // and the close must sit above the 240-bar low + LOW_GUARD_BPS.
+    if (drift >= RANGE_DRIFT_MIN_BPS && volOk) {
+      const dipBps = (mid - close) / mid * 10000;
+      if (dipBps >= RANGE_DIP_BPS) {
+        const lo = this.donchianLow240();
+        if (lo !== null && close < lo * (1 + LOW_GUARD_BPS / 10000)) return [];
+        const midAgo = this.emaMid24BarsAgo();
+        if (midAgo !== null && mid < midAgo) return [];
+        this.pendingKind = "range";
+        return this.buyOrder(cash);
+      }
     }
     return [];
   }

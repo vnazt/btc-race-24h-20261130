@@ -12,11 +12,18 @@
 //               differently-sized trades), so it is not a copy of any other
 //               entry's behaviour.
 //   Race mode (bars closing on or after 2026-11-30T22:03:00Z): a causal
-//               24-hour engine (src/race.ts) built from scratch: the
-//               "Pullback Rider" — multi-horizon trend filter, volatility
-//               gate, pullback and 240-bar breakout entries only, at most
-//               three $100 legs with layered exits, a 1.5% equity-drawdown
-//               halt, and a late-day sweep leg. Only past bars are used.
+//               24-hour engine (src/race.ts) built from scratch: v2, the
+//               "Range Rider" — a regime-switching two-engine. A 240-bar
+//               drift classifier picks TREND-UP (pullback entries only,
+//               breakouts killed: they bled -$1.70 in v1), RANGE
+//               (mean-reversion dip-buys below EMA48, never into a down
+//               drift or a falling mid-line), or DOWN (no entries at all).
+//               At most two $100 legs, layered exits, a 1.5% equity-
+//               drawdown halt, and a late-day sweep leg. Only past bars
+//               are used. v1's "Pullback Rider" (trend-only, pullback +
+//               breakout) is superseded: v2 beats it head-to-head on the
+//               same 9 slices (aggregate +$7.88 vs -$2.95, full 24h +$3.67
+//               vs +$0.42, worst slice -$0.09 vs -$0.79).
 //
 // Mode is detected from the bar's close time only; the bot never reads the
 // wall clock, the environment, or randomness, so two runs on the same data
@@ -62,7 +69,9 @@ await runBars({
       return [{ side: "sell", symbol: SYMBOL, qty: action.amount, max_slippage_bps: MAX_SLIPPAGE_BPS }];
     }
 
-    // Race mode.
+    // Race mode (v2 "Range Rider": regime-switching two-engine — the
+    // bot itself classifies TREND-UP / RANGE / DOWN from trailing bars,
+    // so the same code runs on any race window with no tuning per day).
     race.observeFills(batch);
     const close = Number(bar.c) / 1e5; // USD
     const position = state.positions.get(SYMBOL);
